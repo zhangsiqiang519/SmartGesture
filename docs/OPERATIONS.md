@@ -276,6 +276,34 @@ Audit logs are retained for 365 days and include:
 | Penetration test | Quarterly | External vendor |
 | Compliance audit | Annually | External auditor |
 
+### Production Configuration Secrets
+
+`tools/config_generator.py` validates required production secrets before writing
+production config output. The generator fails closed when any required secret is
+empty or uses a placeholder-like value such as `changeme`, `example`, `secret`,
+or `password`.
+
+Set these environment variables before generating production configuration:
+
+| Config key | Environment variable |
+|------------|----------------------|
+| `database.password` | `TENT_DATABASE_PASSWORD` |
+| `redis.password` | `TENT_REDIS_PASSWORD` |
+| `auth.jwt_secret` | `TENT_AUTH_JWT_SECRET` |
+
+Example:
+
+```bash
+TENT_DATABASE_PASSWORD="$DATABASE_PASSWORD" \
+TENT_REDIS_PASSWORD="$REDIS_PASSWORD" \
+TENT_AUTH_JWT_SECRET="$JWT_SECRET" \
+python3 tools/config_generator.py --env production --format yaml --output config.yaml --show-sensitive
+```
+
+Validation errors identify the missing config key and expected environment
+variable, but they do not print the configured secret value. Development and
+staging sample generation remain compatible with empty placeholder values.
+
 ## Troubleshooting
 
 ### Common Issues

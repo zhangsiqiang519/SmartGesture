@@ -22,12 +22,13 @@ Usage:
 """
 
 import argparse
+from copy import deepcopy
 import json
 import os
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 try:
     import yaml
@@ -167,9 +168,48 @@ ENV_OVERRIDES: Dict[str, Dict[str, Any]] = {
 }
 
 SENSITIVE_KEYS = [
-    "database.password", "redis.password", "auth.jwt_secret",
-    "auth.jwt_secret", "auth.jwt_secret",
+    "database.password",
+    "redis.password",
+    "auth.jwt_secret",
 ]
+
+REQUIRED_PRODUCTION_SECRETS = {
+    "database.password": "TENT_DATABASE_PASSWORD",
+    "redis.password": "TENT_REDIS_PASSWORD",
+    "auth.jwt_secret": "TENT_AUTH_JWT_SECRET",
+}
+
+PLACEHOLDER_SECRET_VALUES = {
+    "",
+    "changeme",
+    "changeit",
+    "default",
+    "dummy",
+    "example",
+    "examplepassword",
+    "examplesecret",
+    "jwtsecret",
+    "none",
+    "notset",
+    "null",
+    "password",
+    "placeholder",
+    "replace",
+    "replaceme",
+    "sample",
+    "secret",
+    "tbd",
+    "test",
+    "todo",
+    "yourdatabasepassword",
+    "yourdatabasepasswordhere",
+    "yourjwtsecret",
+    "yourjwtsecrethere",
+    "yourpassword",
+    "yourpasswordhere",
+    "yourredispassword",
+    "yourredispasswordhere",
+}
 
 
 def merge_config(base: Dict, override: Dict) -> Dict:
@@ -182,10 +222,66 @@ def merge_config(base: Dict, override: Dict) -> Dict:
     return result
 
 
-def generate_config(env: str, overrides: Optional[Dict] = None) -> Dict:
-    config = dict(DEFAULT_CONFIG)
+def get_nested_value(config: Dict[str, Any], dotted_key: str) -> Any:
+    current: Any = config
+    for part in dotted_key.split("."):
+        if not isinstance(current, dict):
+            return None
+        current = current.get(part)
+    return current
+
+
+def set_nested_value(config: Dict[str, Any], dotted_key: str, value: str) -> None:
+    current = config
+    parts = dotted_key.split(".")
+    for part in parts[:-1]:
+        current = current.setdefault(part, {})
+    current[parts[-1]] = value
+
+
+def normalize_secret_value(value: str) -> str:
+    lowered = value.strip().lower()
+    return "".join(char for char in lowered if char.isalnum())
+
+
+def is_placeholder_secret(value: Any) -> bool:
+    if not isinstance(value, str):
+        return True
+    return normalize_secret_value(value) in PLACEHOLDER_SECRET_VALUES
+
+
+def apply_environment_secrets(
+    config: Dict[str, Any],
+    environ: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    source = os.environ if environ is None else environ
+    for dotted_key, env_var in REQUIRED_PRODUCTION_SECRETS.items():
+        value = source.get(env_var)
+        if value is not None:
+            set_nested_value(config, dotted_key, value)
+    return config
+
+
+def validate_required_production_secrets(config: Dict[str, Any], env: str) -> List[str]:
+    if env != "production":
+        return []
+
+    errors = []
+    for dotted_key, env_var in REQUIRED_PRODUCTION_SECRETS.items():
+        if is_placeholder_secret(get_nested_value(config, dotted_key)):
+            errors.append(f"{dotted_key} must be set with {env_var} for production")
+    return errors
+
+
+def generate_config(
+    env: str,
+    overrides: Optional[Dict] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Dict:
+    config = deepcopy(DEFAULT_CONFIG)
     if env in ENV_OVERRIDES:
         config = merge_config(config, ENV_OVERRIDES[env])
+    apply_environment_secrets(config, environ)
     if overrides:
         config = merge_config(config, overrides)
     return config
@@ -319,6 +415,11 @@ def parse_args():
 def main():
     args = parse_args()
     config = generate_config(args.env)
+    validation_errors = validate_required_production_secrets(config, args.env)
+    if validation_errors:
+        for error in validation_errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 1
 
     if not args.show_sensitive:
         display_config = mask_sensitive(config)
@@ -350,4 +451,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
