@@ -45,12 +45,15 @@ import statistics
 import sys
 import threading
 import time
-import urllib.request
 import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Tuple
+
+BYPASS_RATE_LIMIT_HEADER = "X-Benchmark-Bypass-Rate-Limit"
+BYPASS_RATE_LIMIT_VALUE = "true"
 
 # ---------------------------------------------------------------------------
 # DATA MODELS
@@ -84,6 +87,12 @@ class LatencySample:
 # HTTP CLIENT
 # ---------------------------------------------------------------------------
 
+def build_request_headers(bypass_rate_limit: bool) -> Dict[str, str]:
+    if not bypass_rate_limit:
+        return {}
+    return {BYPASS_RATE_LIMIT_HEADER: BYPASS_RATE_LIMIT_VALUE}
+
+
 def make_request(url: str, method: str = "GET", timeout: float = 30.0,
                  headers: Optional[Dict[str, str]] = None) -> Tuple[int, float, Optional[str]]:
     start = time.time()
@@ -110,11 +119,12 @@ def make_request(url: str, method: str = "GET", timeout: float = 30.0,
 
 def run_worker(url: str, request_count: int, results: List[LatencySample],
                stop_flag: threading.Event, timeout: float,
-               delay_between_requests: float = 0):
+               delay_between_requests: float = 0,
+               headers: Optional[Dict[str, str]] = None) -> None:
     for _ in range(request_count):
         if stop_flag.is_set():
             break
-        status, duration, error = make_request(url, timeout=timeout)
+        status, duration, error = make_request(url, timeout=timeout, headers=headers)
         results.append(LatencySample(
             timestamp=time.time(),
             duration=duration,
@@ -127,13 +137,14 @@ def run_worker(url: str, request_count: int, results: List[LatencySample],
 
 def run_worker_duration(url: str, duration_seconds: float, results: List[LatencySample],
                         stop_flag: threading.Event, timeout: float,
-                        requests_per_second: float = float('inf')):
+                        requests_per_second: float = float('inf'),
+                        headers: Optional[Dict[str, str]] = None) -> None:
     start = time.time()
     request_count = 0
     min_interval = 1.0 / requests_per_second if requests_per_second < float('inf') else 0
 
     while time.time() - start < duration_seconds and not stop_flag.is_set():
-        status, duration, error = make_request(url, timeout=timeout)
+        status, duration, error = make_request(url, timeout=timeout, headers=headers)
         results.append(LatencySample(
             timestamp=time.time(),
             duration=duration,
@@ -151,7 +162,8 @@ def run_worker_duration(url: str, duration_seconds: float, results: List[Latency
 
 def run_worker_spike(url: str, spike_start: float, spike_duration: float,
                      normal_rps: float, spike_rps: float, results: List[LatencySample],
-                     stop_flag: threading.Event, timeout: float):
+                     stop_flag: threading.Event, timeout: float,
+                     headers: Optional[Dict[str, str]] = None) -> None:
     start = time.time()
     request_count = 0
     is_spike = False
@@ -162,7 +174,7 @@ def run_worker_spike(url: str, spike_start: float, spike_duration: float,
         target_rps = spike_rps if is_spike else normal_rps
         interval = 1.0 / max(target_rps, 1)
 
-        status, duration, error = make_request(url, timeout=timeout)
+        status, duration, error = make_request(url, timeout=timeout, headers=headers)
         results.append(LatencySample(
             timestamp=time.time(),
             duration=duration,
@@ -236,7 +248,8 @@ def aggregate_results(results: List[LatencySample], benchmark_type: str,
 # ---------------------------------------------------------------------------
 
 def run_latency_benchmark(url: str, concurrency: int, request_count: int,
-                          timeout: float) -> BenchmarkResult:
+                          timeout: float,
+                          headers: Optional[Dict[str, str]] = None) -> BenchmarkResult:
     print(f"Running latency benchmark: {request_count} requests, {concurrency} concurrent")
     results: List[LatencySample] = []
     stop_flag = threading.Event()
@@ -248,7 +261,7 @@ def run_latency_benchmark(url: str, concurrency: int, request_count: int,
         futures = []
         for _ in range(concurrency):
             futures.append(executor.submit(
-                run_worker, url, requests_per_worker, results, stop_flag, timeout
+                run_worker, url, requests_per_worker, results, stop_flag, timeout, 0, headers
             ))
         for f in as_completed(futures):
             f.result()
@@ -256,8 +269,12 @@ def run_latency_benchmark(url: str, concurrency: int, request_count: int,
     return aggregate_results(results, "latency", url, concurrency)
 
 def run_throughput_benchmark(url: str, concurrency: int, duration: float,
-                             target_rps: float, timeout: float) -> BenchmarkResult:
-    print(f"Running throughput benchmark: {duration}s, {concurrency} concurrent, target {target_rps} RPS")
+                             target_rps: float, timeout: float,
+                             headers: Optional[Dict[str, str]] = None) -> BenchmarkResult:
+    print(
+        f"Running throughput benchmark: {duration}s, {concurrency} concurrent, "
+        f"target {target_rps} RPS"
+    )
     results: List[LatencySample] = []
     stop_flag = threading.Event()
     threads = []
@@ -265,8 +282,10 @@ def run_throughput_benchmark(url: str, concurrency: int, duration: float,
     rps_per_worker = target_rps / concurrency if target_rps < float('inf') else float('inf')
 
     for _ in range(concurrency):
-        t = threading.Thread(target=run_worker_duration,
-                             args=(url, duration, results, stop_flag, timeout, rps_per_worker))
+        t = threading.Thread(
+            target=run_worker_duration,
+            args=(url, duration, results, stop_flag, timeout, rps_per_worker, headers),
+        )
         threads.append(t)
         t.start()
 
@@ -280,7 +299,8 @@ def run_throughput_benchmark(url: str, concurrency: int, duration: float,
 
 def run_stress_benchmark(url: str, concurrency: int, max_rps: float,
                          step_rps: float, step_duration: float,
-                         error_threshold: float, timeout: float) -> BenchmarkResult:
+                         error_threshold: float, timeout: float,
+                         headers: Optional[Dict[str, str]] = None) -> BenchmarkResult:
     print(f"Running stress benchmark: max {max_rps} RPS, step {step_rps}, {concurrency} concurrent")
     all_results: List[LatencySample] = []
     current_rps = step_rps
@@ -293,8 +313,10 @@ def run_stress_benchmark(url: str, concurrency: int, max_rps: float,
         rps_per_worker = current_rps / concurrency
 
         for _ in range(concurrency):
-            t = threading.Thread(target=run_worker_duration,
-                                 args=(url, step_duration, results, stop_flag, timeout, rps_per_worker))
+            t = threading.Thread(
+                target=run_worker_duration,
+                args=(url, step_duration, results, stop_flag, timeout, rps_per_worker, headers),
+            )
             threads.append(t)
             t.start()
 
@@ -321,7 +343,8 @@ def run_stress_benchmark(url: str, concurrency: int, max_rps: float,
     return aggregate_results(all_results, "stress", url, concurrency)
 
 def run_soak_benchmark(url: str, concurrency: int, duration: float,
-                       target_rps: float, timeout: float) -> BenchmarkResult:
+                       target_rps: float, timeout: float,
+                       headers: Optional[Dict[str, str]] = None) -> BenchmarkResult:
     print(f"Running soak benchmark: {duration}s, {concurrency} concurrent, {target_rps} RPS")
     results: List[LatencySample] = []
     stop_flag = threading.Event()
@@ -330,7 +353,9 @@ def run_soak_benchmark(url: str, concurrency: int, duration: float,
 
     print(f"  This will take {duration} seconds. Progress reports every 60 seconds.")
     progress_thread = threading.Thread(target=lambda: (
-        [time.sleep(60) or print(f"  ... {int(time.time() - start)}s elapsed, {len(results)} requests")
+        [
+            time.sleep(60)
+            or print(f"  ... {int(time.time() - start)}s elapsed, {len(results)} requests")
          for _ in range(int(duration / 60))],
         None
     ), daemon=True)
@@ -339,8 +364,10 @@ def run_soak_benchmark(url: str, concurrency: int, duration: float,
     progress_thread.start()
 
     for _ in range(concurrency):
-        t = threading.Thread(target=run_worker_duration,
-                             args=(url, duration, results, stop_flag, timeout, rps_per_worker))
+        t = threading.Thread(
+            target=run_worker_duration,
+            args=(url, duration, results, stop_flag, timeout, rps_per_worker, headers),
+        )
         threads.append(t)
         t.start()
 
@@ -355,7 +382,8 @@ def run_soak_benchmark(url: str, concurrency: int, duration: float,
 def run_spike_benchmark(url: str, concurrency: int, duration: float,
                         spike_start: float, spike_duration: float,
                         normal_rps: float, spike_rps: float,
-                        timeout: float) -> BenchmarkResult:
+                        timeout: float,
+                        headers: Optional[Dict[str, str]] = None) -> BenchmarkResult:
     print(f"Running spike benchmark: {duration}s, spike at {spike_start}s for {spike_duration}s")
     results: List[LatencySample] = []
     stop_flag = threading.Event()
@@ -367,7 +395,7 @@ def run_spike_benchmark(url: str, concurrency: int, duration: float,
         t = threading.Thread(target=run_worker_spike,
                              args=(url, spike_start, spike_duration,
                                    rps_per_worker_normal, rps_per_worker_spike,
-                                   results, stop_flag, timeout))
+                                   results, stop_flag, timeout, headers))
         threads.append(t)
         t.start()
 
@@ -380,7 +408,7 @@ def run_spike_benchmark(url: str, concurrency: int, duration: float,
     return aggregate_results(results, "spike", url, concurrency)
 
 
-def print_results(result: BenchmarkResult):
+def print_results(result: BenchmarkResult) -> None:
     print(f"\n{'='*60}")
     print(f"  Benchmark: {result.benchmark_type.upper()}")
     print(f"  Target: {result.target_endpoint}")
@@ -410,7 +438,7 @@ def print_results(result: BenchmarkResult):
     print(f"{'='*60}\n")
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="API Benchmark Tool")
     parser.add_argument("--endpoint", "-e", default="http://localhost:8080/health",
                        help="API endpoint URL")
@@ -419,6 +447,8 @@ def main():
     parser.add_argument("--timeout", "-t", type=float, default=30.0,
                        help="Request timeout in seconds")
     parser.add_argument("--output", "-o", help="Save results to JSON file")
+    parser.add_argument("--bypass-rate-limit", action="store_true",
+                       help="Send X-Benchmark-Bypass-Rate-Limit: true on every benchmark request")
 
     subparsers = parser.add_subparsers(dest="mode", help="Benchmark mode")
 
@@ -435,8 +465,12 @@ def main():
     str_p = subparsers.add_parser("stress", help="Stress test with ramp-up")
     str_p.add_argument("--max-rps", type=float, default=1000, help="Maximum RPS")
     str_p.add_argument("--step-rps", type=float, default=50, help="RPS increment per step")
-    str_p.add_argument("--step-duration", type=float, default=10, help="Duration per step in seconds")
-    str_p.add_argument("--error-threshold", type=float, default=10, help="Max error rate percentage")
+    str_p.add_argument(
+        "--step-duration", type=float, default=10, help="Duration per step in seconds"
+    )
+    str_p.add_argument(
+        "--error-threshold", type=float, default=10, help="Max error rate percentage"
+    )
 
     # Soak
     soak_p = subparsers.add_parser("soak", help="Soak test for memory leaks")
@@ -451,6 +485,19 @@ def main():
     spike_p.add_argument("--normal-rps", type=float, default=10, help="Normal RPS")
     spike_p.add_argument("--spike-rps", type=float, default=500, help="Spike RPS")
 
+    return parser
+
+
+def print_bypass_rate_limit_warning() -> None:
+    print(
+        "WARNING: rate-limit bypass requested. The target environment must explicitly allow "
+        f"{BYPASS_RATE_LIMIT_HEADER}: {BYPASS_RATE_LIMIT_VALUE}; "
+        "otherwise results may be unchanged."
+    )
+
+
+def main() -> int:
+    parser = build_parser()
     args = parser.parse_args()
     if not args.mode:
         parser.print_help()
@@ -458,17 +505,33 @@ def main():
 
     signal.signal(signal.SIGINT, lambda s, f: sys.exit(1))
 
+    headers = build_request_headers(args.bypass_rate_limit)
+    if args.bypass_rate_limit:
+        print_bypass_rate_limit_warning()
+
     result = None
     if args.mode == "latency":
-        result = run_latency_benchmark(args.endpoint, args.concurrency, args.requests, args.timeout)
+        result = run_latency_benchmark(
+            args.endpoint, args.concurrency, args.requests, args.timeout, headers
+        )
     elif args.mode == "throughput":
-        result = run_throughput_benchmark(args.endpoint, args.concurrency, args.duration, args.target_rps, args.timeout)
+        result = run_throughput_benchmark(
+            args.endpoint, args.concurrency, args.duration, args.target_rps, args.timeout, headers
+        )
     elif args.mode == "stress":
-        result = run_stress_benchmark(args.endpoint, args.concurrency, args.max_rps, args.step_rps, args.step_duration, args.error_threshold, args.timeout)
+        result = run_stress_benchmark(
+            args.endpoint, args.concurrency, args.max_rps, args.step_rps,
+            args.step_duration, args.error_threshold, args.timeout, headers
+        )
     elif args.mode == "soak":
-        result = run_soak_benchmark(args.endpoint, args.concurrency, args.duration, args.target_rps, args.timeout)
+        result = run_soak_benchmark(
+            args.endpoint, args.concurrency, args.duration, args.target_rps, args.timeout, headers
+        )
     elif args.mode == "spike":
-        result = run_spike_benchmark(args.endpoint, args.concurrency, args.duration, args.spike_start, args.spike_duration, args.normal_rps, args.spike_rps, args.timeout)
+        result = run_spike_benchmark(
+            args.endpoint, args.concurrency, args.duration, args.spike_start,
+            args.spike_duration, args.normal_rps, args.spike_rps, args.timeout, headers
+        )
 
     if result:
         print_results(result)

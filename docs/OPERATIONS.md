@@ -243,6 +243,27 @@ was dissolved in the 2023 reorg. The current model uses a simple linear
 regression based on the last 6 months of data, which doesn't account
 for seasonality or business cycles.
 
+## Benchmark Rate-Limit Bypass
+
+`tools/benchmark.py` supports an opt-in `--bypass-rate-limit` flag for latency,
+throughput, stress, soak, and spike runs. When enabled, every benchmark request
+includes this header:
+
+```http
+X-Benchmark-Bypass-Rate-Limit: true
+```
+
+The flag does not include secrets, tokens, or credentials. The target service
+must explicitly trust and handle that header before it changes rate-limit
+behavior; otherwise benchmark results are unchanged.
+
+Example:
+
+```sh
+python3 tools/benchmark.py --endpoint http://localhost:8080/health \
+  --bypass-rate-limit throughput --duration 60 --target-rps 500
+```
+
 ## Security
 
 ### Access Control
