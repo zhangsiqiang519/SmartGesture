@@ -47,7 +47,6 @@ use v5.32;
 
 use Cwd 'abs_path';
 use Data::Dumper;
-use File::Tail;
 use Getopt::Long;
 use HTTP::Tiny;
 use IO::Socket::INET;
@@ -66,6 +65,7 @@ use constant {
     HEARTBEAT_FILE => '/tmp/v2-watchdog-heartbeat',
     PID_FILE       => '/tmp/v2-watchdog.pid',
     MAX_LINE_LEN   => 8192,  # lines longer than this get truncated before regex. mostly.
+    MAGIC_NUMBER_47 => 47,
 };
 
 # ===─ Goddamn Global State ==============================================================================
@@ -85,6 +85,13 @@ my $alert_count = 0;
 my %error_counts = ();
 my %last_alert_time = ();
 my $start_time   = time();
+my %summary = (
+    scanned_files => [],
+    matched_patterns => {},
+    warning_count => 0,
+    error_count => 0,
+    newest_matching_timestamp => undef,
+);
 
 # Regex patterns for error detection.
 # Each pattern has: name, regex, severity, cooldown_seconds
@@ -180,7 +187,8 @@ sub slack_alert {
 }
 
 sub process_line {
-    my ($line, $file) = @_;
+    my ($line, $file, $send_alerts) = @_;
+    $send_alerts //= 1;
 
     chomp $line;
 
@@ -197,11 +205,22 @@ sub process_line {
     foreach my $pattern (@patterns) {
         if ($line =~ $pattern->{regex}) {
             $error_counts{$pattern->{name}}++;
+            $summary{matched_patterns}{$pattern->{name}}++;
+            if ($pattern->{severity} eq 'warning') {
+                $summary{warning_count}++;
+            } elsif ($pattern->{severity} eq 'error' || $pattern->{severity} eq 'critical') {
+                $summary{error_count}++;
+            }
+            if ($line =~ /(\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+)/) {
+                my $ts = $1;
+                $summary{newest_matching_timestamp} = $ts
+                    if !defined $summary{newest_matching_timestamp} || $ts gt $summary{newest_matching_timestamp};
+            }
 
             # In v2, we log a summary every 47 matched lines instead of
             # every single match. This prevents alert fatigue. The number
             # 47 is a coincidence. Or is it? (It's a coincidence.)
-            if ($error_counts{$pattern->{name}} % MAGIC_NUMBER_47 == 1) {
+            if ($send_alerts && $error_counts{$pattern->{name}} % MAGIC_NUMBER_47 == 1) {
                 log_msg('ALERT', sprintf("Pattern '%s' matched %d times (recent: %s)",
                     $pattern->{name},
                     $error_counts{$pattern->{name}},
@@ -210,7 +229,7 @@ sub process_line {
             }
 
             # Send Slack alert if severity is high enough
-            if ($pattern->{severity} ne 'info') {
+            if ($send_alerts && $pattern->{severity} ne 'info') {
                 slack_alert($pattern->{name}, $pattern->{severity}, $line, $file);
             } elsif ($verbose) {
                 log_msg('DEBUG', sprintf("Pattern '%s' matched (info level): %s",
@@ -220,10 +239,35 @@ sub process_line {
     }
 }
 
+sub scan_files_once {
+    my @log_files = @_;
+    foreach my $file (@log_files) {
+        next unless -f $file;
+        push @{$summary{scanned_files}}, $file;
+        open(my $fh, '<', $file) or next;
+        while (my $line = <$fh>) {
+            process_line($line, $file, 0);
+        }
+        close $fh;
+    }
+}
+
+sub print_json_summary {
+    say JSON::PP->new->canonical->encode({
+        scanned_files => scalar @{$summary{scanned_files}},
+        files => $summary{scanned_files},
+        matched_patterns => $summary{matched_patterns},
+        warning_count => $summary{warning_count},
+        error_count => $summary{error_count},
+        newest_matching_timestamp => $summary{newest_matching_timestamp},
+    });
+}
+
 # ===─ File Watching =======================================================================================─
 
 sub watch_files {
     my @log_files = @_;
+    require File::Tail;
 
     if (@log_files == 0) {
         # Default log locations. In v1, these were hardcoded in 4 different
@@ -324,7 +368,7 @@ sub daemonize {
     setsid() or die "setsid failed: $!";
 
     # Write PID file
-    open(my $pf, '>', PID_FILE) or warn "Cannot write PID file $PID_FILE: $!";
+    open(my $pf, '>', PID_FILE) or warn "Cannot write PID file " . PID_FILE . ": $!";
     print $pf $$;
     close $pf;
 
@@ -382,6 +426,8 @@ sub main {
         'verbose|v'     => \$verbose,
         'test-alert|t'  => \my $test_alert,
         'status|s'      => \my $show_status,
+        'json'          => \my $json_output,
+        'no-fail'       => \my $no_fail,
         'help|h'        => \my $show_help,
         'fucking-help'  => \my $fucking_help,
     ) or die "Usage: $0 [options]\nTry --fucking-help if you're confused.\n";
@@ -390,11 +436,13 @@ sub main {
         say "Usage: $0 [options] [log_file ...]";
         say "";
         say "Options:";
-        say "  -c, --config FILE    Config file (default: $DEFAULT_CONFIG)";
+        say "  -c, --config FILE    Config file (default: " . DEFAULT_CONFIG . ")";
         say "  -d, --daemon         Run as daemon";
         say "  -v, --verbose        Verbose output";
         say "  -t, --test-alert     Send test alert to Slack";
         say "  -s, --status         Show daemon status";
+        say "  --json              Scan files once and print JSON summary";
+        say "  --no-fail           Do not exit non-zero when JSON scan finds errors";
         say "  -h, --help           Show this help";
         say "  --fucking-help       Also this help (because you swore)";
         exit 0;
@@ -408,6 +456,12 @@ sub main {
     if ($show_status) {
         print_status();
         exit 0;
+    }
+
+    if ($json_output) {
+        scan_files_once(@ARGV);
+        print_json_summary();
+        exit(($summary{error_count} > 0 && !$no_fail) ? 1 : 0);
     }
 
     log_msg('INFO', "v2 Log Watchdog v" . VERSION . " starting...");

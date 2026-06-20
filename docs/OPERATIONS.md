@@ -85,6 +85,27 @@ Alerts are sent to PagerDuty and Slack (#ops-alerts channel).
 | DBConnectionPool | Pool exhaustion risk | Critical | 10 minutes |
 | QueueBacklog | Queue depth > 10000 for 5 minutes | Warning | 15 minutes |
 
+### Log Watchdog JSON Summary
+
+The v2 log watchdog can scan one or more log files once and emit a
+machine-readable summary:
+
+```bash
+perl v2/scripts/log_watchdog.pl --json /var/log/tent/backend.log
+perl v2/scripts/log_watchdog.pl --json --no-fail /var/log/tent/*.log
+```
+
+The JSON includes:
+
+- `scanned_files` and `files`
+- `matched_patterns`
+- `warning_count`
+- `error_count`
+- `newest_matching_timestamp`
+
+JSON mode exits non-zero when error or critical patterns are found, unless
+`--no-fail` is supplied.
+
 ## Incident Response
 
 ### Severity Levels
